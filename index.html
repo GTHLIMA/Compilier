@@ -1,0 +1,332 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>slow rush ascii</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #120604; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="fx"></canvas>
+<script src="cover.js"></script>
+<script>
+// ---- settings ----
+const BPM = 98, BEAT = 60 / BPM, LOOP = 32 * BEAT;  // 8 bars; every motion repeats on this, so time never grows
+const ANCHOR_Y = 0.42;    // which slice of the cover stays on a wide screen: 0 = top, 1 = bottom
+const CELL_H_1080 = 12;   // character height in pixels on a 1080p screen
+const FPS = 30;
+const GRAINS = 420;
+const CHARS = " .:-=+*#%8@|/\\~";  // 0..10 brightness ramp, then strokes
+
+// ---- calibration: places on the cover, in units where the cover's height is 1000 ----
+const SCENE = `
+const vec4 WINDOW = vec4(289., 280., 489., 550.);  // x0 y0 x1 y1, y0 is the top of the arch
+const float WINDOW_ARCH = 59.;
+const vec4 LEAF    = vec4(613., 419., 741., 585.); // open door leaf, in front
+const float LEAF_HEAD = 8.;                        // heavy band across its top
+const vec4 DOORWAY = vec4(719., 394., 846., 537.); // frame behind it
+const float JAMB = 836.;                           // thin post down its right side...
+const vec2 STUDS = vec2(437., 450.);               // ...with two + studs on it
+const vec4 FAR    = vec4(762., 450., 812., 519.);  // small lit window inside the doorway
+const float FAR_ARCH = 8.5;
+const vec2 FAR_GRID = vec2(3., 2.);                // its grille above the transom: columns, rows
+const float FAR_TRANSOM = .55;                     // where the heavy bar crosses it, top to bottom
+const float FAR_SKEW = .1;                         // seen slightly from the side: its right shoulder sits lower
+const float FAR_GLOW = .8;
+// outline of the dune in front of the door, traced from the original (x, top of the sand), left to right
+const vec2 DUNE_EDGE[18] = vec2[](vec2(600., 610.), vec2(645., 593.), vec2(680., 583.), vec2(702., 576.), vec2(713., 557.),
+  vec2(728., 549.), vec2(734., 540.), vec2(740., 528.), vec2(746., 509.), vec2(752., 500.), vec2(758., 502.),
+  vec2(764., 509.), vec2(793., 521.), vec2(816., 536.), vec2(850., 538.), vec2(891., 557.), vec2(918., 576.), vec2(990., 593.));
+const vec2 FAR_SILL = vec2(817., 525.);            // the far window's light lands on the sand here
+const vec2 SUN    = vec2(383., 535.);              // sunlit sand under the window
+const vec2 VP     = vec2(683., 250.);              // where the ceiling lines meet
+const float CEIL_SLOPE = 0.47;
+const float SAND_TOP = 470., SAND_ALL = 650.;      // sand starts below SAND_TOP (by colour), all sand below SAND_ALL
+const float WALL_LUM = .42;                       // brighter wall gets strokes, darker gets dots
+`;
+const SUN = [383, 535];
+
+const VERT = `#version 300 es
+void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0, 1); }`;
+
+const SCENE_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D photo, atlas;
+uniform vec2 res, cell;
+uniform float t, anchor;
+out vec4 o;
+const float BEAT = ${BEAT}, LOOP = ${LOOP}, TAU = 6.2831853;
+const int DOT = 1, COLON = 2, DASH = 3, EQ = 4, PLUS = 5, UPRIGHT = 11, SLASH = 12, BACK = 13, WAVE = 14;
+${SCENE}
+vec2 D, O0, U; float lod;
+
+vec2 toCover(vec2 p) { return (p - O0) / D; }
+bool inRect(vec2 P, vec4 r) { return all(greaterThanEqual(P, r.xy)) && all(lessThan(P, r.zw)); }
+bool inArched(vec2 P, vec4 r, float h) {
+  vec2 c = vec2((r.x + r.z) * .5, r.y + h);
+  return inRect(P, vec4(r.x, c.y, r.zw)) || (P.y < c.y && length((P - c) / vec2((r.z - r.x) * .5, h)) < 1.);
+}
+bool inWindow(vec2 P) { return inArched(P, WINDOW, WINDOW_ARCH); }
+float hash(vec2 ci) { return fract(sin(dot(ci, vec2(12.9898, 78.233))) * 43758.5453); }
+vec2 farLocal(vec2 P) { return vec2(P.x, P.y - FAR_SKEW * (P.x - (FAR.x + FAR.z) * .5)); }  // undo the tilt
+// rough distance inside the far window's arched outline (negative outside), in untilted units
+float farEdge(vec2 P) {
+  vec2 q = farLocal(P), c = vec2((FAR.x + FAR.z) * .5, FAR.y + FAR_ARCH), r = vec2((FAR.z - FAR.x) * .5, FAR_ARCH);
+  float side = min(r.x - abs(q.x - c.x), FAR.w - q.y);
+  return q.y < c.y ? min(side, (1. - length((q - c) / r)) * FAR_ARCH) : side;
+}
+// the dune in front of the door: a steep left flank, and a right one that eases off onto the floor
+float duneTop(float x) {  // flat beyond the traced ends
+  for (int i = 1; i < 18; i++)
+    if (x < DUNE_EDGE[i].x) return mix(DUNE_EDGE[i - 1].y, DUNE_EDGE[i].y, clamp((x - DUNE_EDGE[i - 1].x) / (DUNE_EDGE[i].x - DUNE_EDGE[i - 1].x), 0., 1.));
+  return DUNE_EDGE[17].y;
+}
+// a heavy transom and a red rim, with fainter mullions and panes, soft-edged like the photo's bars
+float farBars(vec2 P, float edge) {
+  vec2 q = farLocal(P);
+  float transom = mix(FAR.y, FAR.w, FAR_TRANSOM);
+  vec2 pane = vec2(FAR.z - FAR.x, transom - FAR.y) / FAR_GRID;
+  vec2 m = abs(fract((q - FAR.xy) / pane + .5) - .5) * pane;  // distance to the nearest grid line
+  float thin = min(m.x, q.y < transom ? m.y : 99.);
+  float heavy = min(abs(q.y - transom) - .4, edge - .3);
+  return max(.6 * (1. - smoothstep(.2, .7, thin)), 1. - smoothstep(.3, .9, heavy));
+}
+// the door: a leaf with a heavy head band over rows of +-+- studs, and behind it
+// a frame of tall slats under a double beam, with a studded post down its right side
+int doorGlyph(vec2 P, vec2 ci, vec2 cu) {
+  if (inRect(P, LEAF)) {
+    if (P.x - LEAF.x < cu.x || LEAF.z - P.x < cu.x) return UPRIGHT;
+    if (P.y - LEAF.y < LEAF_HEAD || LEAF.w - P.y < cu.y) return EQ;
+    if (mod(ci.y, 2.) > .5) return 0;
+    return mod(ci.x, 2.) < 1. ? PLUS : DASH;
+  }
+  float row = floor((P.y - DOORWAY.y) / cu.y);
+  if (P.x - DOORWAY.x < cu.x || DOORWAY.z - P.x < cu.x) return UPRIGHT;  // the posts run up through the beam
+  if (row < 3.) return row == 1. ? DASH : EQ;
+  if (abs(P.x - JAMB) < cu.x * .5) return any(lessThan(abs(P.y - STUDS), vec2(cu.y * .5))) ? PLUS : UPRIGHT;
+  return mod(ci.x, 2.) < 1. ? UPRIGHT : 0;
+}
+float depth(vec2 P) {
+  vec2 d = vec2((P.x - SUN.x) / 2.3, P.y - SUN.y + 40.);
+  return length(d) + 13. * sin(P.x / 83. + P.y / 61.) + 7. * sin(P.x / 37. - P.y / 29.);
+}
+int lean(float a) { return a < 21. ? DASH : a < 69. ? BACK : a < 111. ? UPRIGHT : a < 159. ? SLASH : DASH; }
+// 1 in front of the door, fading to 0 out on the open sand
+float nearDoor(vec2 P) {
+  return smoothstep(LEAF.x - 60., LEAF.x + 60., P.x) * (1. - smoothstep(DOORWAY.z - 40., DOORWAY.z + 160., P.x))
+       * (1. - smoothstep(LEAF.w - 20., LEAF.w + 120., P.y));
+}
+int sandMark(vec2 P, float lum, bool underDune, inout vec3 tone) {
+  float dep = depth(P);
+  float ripple = sin(TAU * (dep / (22. + .045 * max(P.y - SUN.y, 0.)) - t / (2. * BEAT)));
+  float gx = depth(P + vec2(1, 0)) - dep, gy = depth(P + vec2(0, 1)) - dep;
+  // on the dune by the door the ripples stand upright as they travel right, so only their crests get a ~
+  float onDune = nearDoor(P) * smoothstep(-10., 10., P.y - duneTop(P.x));
+  int g = ripple > mix(.45, .85, onDune) ? WAVE : ripple > -.35 ? lean(mod(degrees(atan(gx, -gy)), 180.)) : DASH;
+  if (lum < .13 && ripple < .2) g = DOT;
+  tone *= 1.2 + .42 * ripple;
+  if (underDune && g == DOT) g = DASH;  // no blank cells inside the dune
+  // the far window's light lands on the sand beside it in a few short, soft streaks
+  vec2 sh = (P - FAR_SILL) / vec2(12., 8.);
+  float shaft = exp(-dot(sh, sh));
+  if (shaft > .5) g = UPRIGHT;
+  tone *= 1. + .5 * shaft * FAR_GLOW;
+  return g;
+}
+
+void main() {
+  vec2 p = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
+  vec2 sz = vec2(textureSize(photo, 0));
+  float aspect = sz.x / sz.y;
+  D.y = max(res.y, res.x / aspect); D.x = D.y * aspect;
+  O0 = vec2((res.x - D.x) * .5, (res.y - D.y) * anchor);
+  U = vec2(1000. * aspect, 1000.);
+  lod = log2(max(cell.y / D.y * sz.y, 1.));   // one mip texel ~ one cell, so a sample is the cell's mean
+
+  vec2 ci = floor(p / cell);
+  vec2 P = toCover((ci + .5) * cell) * U;
+  vec3 cellc = textureLod(photo, toCover((ci + .5) * cell), lod).rgb;
+  float lum = max(cellc.r, max(cellc.g, cellc.b));
+  vec3 tone = cellc;
+  float noise = hash(ci);
+
+  // the dune in front of the door is plain sand, read from the photo like all the other sand
+  bool underDune = P.y > duneTop(P.x) && P.x > DUNE_EDGE[0].x && P.x < DUNE_EDGE[17].x;  // no dune of its own out on the open floor
+  bool win = inWindow(P), far = farEdge(P) > 0. && !underDune;
+  bool door = (inRect(P, LEAF) || inRect(P, DOORWAY)) && !far && !underDune;
+  bool wall = !win && !door && !far;
+  bool ceil = wall && P.y < VP.y - CEIL_SLOPE * abs(P.x - VP.x);
+  bool sand = wall && !ceil && ((P.y > SAND_TOP && cellc.g > .45 * cellc.r) || P.y > SAND_ALL || underDune);
+
+  // walls: upright strokes, dots where the room is darkest
+  int g = lum > WALL_LUM ? UPRIGHT : noise > .45 ? COLON : DOT;
+  // ceiling: every stroke runs towards the far corner
+  if (ceil) g = lum < .1 ? DOT : lean(mod(degrees(atan(P.y - VP.y, P.x - VP.x)), 180.));
+  if (door) g = doorGlyph(P, ci, cell / D * U);
+  // once a bar a ring of warm light walks out across the room
+  float wave = fract(t / (4. * BEAT));
+  float ring = 1. + .75 * exp(-pow((distance(P, SUN) - 1100. * wave) / 75., 2.)) * (1. - wave);
+  tone *= ring;
+
+  float kick = exp(-6. * fract(t / BEAT));
+  float spill = 1. + (.12 + .38 * kick) * exp(-(pow((P.x - SUN.x - 40.) / 170., 2.) + pow((P.y - SUN.y - 45.) / 120., 2.)));
+  if (win || far) {
+    // clouds drift past the blue panes, the white ones shimmer
+    float drift = P.x - 220. * sin(TAU * t / LOOP);
+    float cloud = sin(drift / 23. + sin(P.y / 17.)) + sin(drift / 11. - P.y / 29.);
+    float sky = smoothstep(.02, .12, cellc.b - cellc.r);
+    float puff = smoothstep(0., 1., (cloud - .35) / 1.1) * sky;
+    tone += puff * (vec3(236, 232, 214) / 255. - tone);
+    g = int(clamp(.25 + .55 * lum + .4 * puff, 0., .999) * 11.);
+    if (far) {  // bright pale glass with grey-blue sky showing through, the marks barely darker than it
+      float speck = smoothstep(-.2, 1., sin(P.x / 3. + 2. * sin(P.y / 4.)) * sin(P.y / 3.5 - P.x / 7. + TAU * t / LOOP));
+      tone = mix(vec3(.9, .87, .86), vec3(.5, .57, .7), .7 * speck) * FAR_GLOW;
+      g = int(clamp(.55 + .35 * speck, 0., .999) * 11.);
+    }
+    tone *= 1. + .07 * kick;
+  } else tone *= spill;
+  if (sand) g = sandMark(P, lum, underDune, tone);
+
+  // ink the glyph over the photograph, which stays underneath turned well down
+  vec3 ink = clamp(tone * (win || far ? 1.08 : 1.62) + 16. / 255., 0., 1.);
+  vec2 f = p - ci * cell;
+  float alpha = texelFetch(atlas, ivec2(float(g) * cell.x + f.x, f.y), 0).a * (far ? .55 : 1.);  // far glass marks stay soft
+  vec3 ph = texture(photo, toCover(p)).rgb;
+  vec2 Pp = toCover(p) * U;
+  float edge = farEdge(Pp);
+  bool winPx = inWindow(Pp), farPx = edge > 0. && !underDune;
+  vec3 img = farPx ? tone * .78 : ph * clamp(tone / (cellc + 1. / 255.), .7, 1.6) * (winPx ? .62 : .3);
+  bool frame = winPx && ph.r > 1.5 * ph.b && ph.r > .5;  // the red window bars stay photographic
+  vec3 c = frame ? ph : mix(img, ink, alpha);
+  // the far window's grille is drawn in, too small to survive in the photo, in the big window's bar colour,
+  // and its rim glows softly onto the wall around it the way the big one does
+  const vec3 BAR = vec3(1., .36, .16);
+  if (farPx) c = mix(c, BAR, farBars(Pp, edge));
+  else if (!underDune) c += BAR * .5 * FAR_GLOW * exp(edge / 4.);
+  o = vec4(c, 1);
+}`;
+
+const BLOOM_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D scene; uniform vec2 res;
+out vec4 o;
+void main() {
+  vec2 uv = gl_FragCoord.xy / res;
+  vec3 soft = .5 * textureLod(scene, uv, 3.).rgb + .5 * textureLod(scene, uv, 5.).rgb;
+  o = vec4(texture(scene, uv).rgb + .35 * soft, 1);
+}`;
+
+const gl = document.getElementById("gl").getContext("webgl2");
+const fx = document.getElementById("fx").getContext("2d");
+
+function program(fragSrc) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, fragSrc]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+function texture(src, mips) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  if (src) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, mips ? gl.LINEAR : gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (src && mips) gl.generateMipmap(gl.TEXTURE_2D);
+  return tex;
+}
+
+const sceneProg = program(SCENE_FRAG), bloomProg = program(BLOOM_FRAG);
+const u = (p, n) => gl.getUniformLocation(p, n);
+const fbo = gl.createFramebuffer(), sceneTex = texture(null, true);
+let photoTex, atlasTex, W, H, cw, ch, cover = {};
+
+// grains: loose sand blown off the dune, from the window down into the room
+const seed = Array.from({ length: GRAINS }, () => [Math.random(), Math.random(), Math.random(), Math.random()]);
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = Math.round(innerWidth * dpr); H = Math.round(innerHeight * dpr);
+  for (const c of [gl.canvas, fx.canvas]) { c.width = W; c.height = H; }
+  ch = Math.max(8, Math.round(CELL_H_1080 * H / 1080)); cw = Math.round(ch * 0.58);
+  // glyph atlas: one cell per character, drawn white
+  const a = document.createElement("canvas");
+  a.width = cw * CHARS.length; a.height = ch;
+  const ac = a.getContext("2d");
+  ac.fillStyle = "#fff"; ac.font = `${Math.round(ch * 0.95)}px Consolas, monospace`;
+  ac.textAlign = "center"; ac.textBaseline = "middle";
+  [...CHARS].forEach((c, i) => ac.fillText(c, i * cw + cw / 2, ch * 0.55));
+  if (atlasTex) gl.deleteTexture(atlasTex);
+  atlasTex = texture(a, false);
+  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+  // same cover-fit as the shader, for the grains
+  const asp = cover.w / cover.h;
+  cover.dh = Math.max(H, W / asp); cover.dw = cover.dh * asp;
+  cover.x0 = (W - cover.dw) / 2; cover.y0 = (H - cover.dh) * ANCHOR_Y;
+}
+
+function frame(t) {
+  gl.viewport(0, 0, W, H);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.useProgram(sceneProg);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, photoTex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+  gl.uniform1i(u(sceneProg, "photo"), 0); gl.uniform1i(u(sceneProg, "atlas"), 1);
+  gl.uniform2f(u(sceneProg, "res"), W, H); gl.uniform2f(u(sceneProg, "cell"), cw, ch);
+  gl.uniform1f(u(sceneProg, "t"), t); gl.uniform1f(u(sceneProg, "anchor"), ANCHOR_Y);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.useProgram(bloomProg);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneTex); gl.generateMipmap(gl.TEXTURE_2D);
+  gl.uniform1i(u(bloomProg, "scene"), 0); gl.uniform2f(u(bloomProg, "res"), W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  fx.clearRect(0, 0, W, H);
+  fx.globalCompositeOperation = "lighter";
+  const k = cover.dh / 1000, dot = Math.max(1, Math.round(H / 700));
+  for (const [born, side, speed, size] of seed) {
+    const life = (born + t / (8 * BEAT)) % 1;
+    const x = SUN[0] - 80 + 150 * side + life * (160 + 620 * speed) + 9 * Math.sin(2 * Math.PI * (life * 3 + born));
+    const y = SUN[1] - 14 + 60 * side * life + life ** 1.5 * (130 + 300 * speed);
+    fx.fillStyle = `rgba(255,214,170,${Math.sin(Math.PI * life) * (0.35 + 0.65 * size)})`;
+    fx.fillRect(cover.x0 + x * k, cover.y0 + y * k, dot * 2, dot);
+  }
+  fx.globalCompositeOperation = "source-over";
+  const beat = Math.floor(t / BEAT);
+  fx.fillStyle = "rgba(240,228,215,0.85)";
+  fx.font = `${Math.round(H / 60)}px Consolas, monospace`;
+  fx.fillText(`${BPM} bpm   bar ${Math.floor(beat / 4) + 1}   beat ${beat % 4 + 1}`, W * 0.04, H * 0.07);
+  fx.fillText(`grains ${GRAINS}`, W * 0.04, H * 0.95);
+}
+
+const img = new Image();
+img.onload = () => {
+  photoTex = texture(img, true);
+  cover.w = img.width; cover.h = img.height;
+  resize(); addEventListener("resize", resize);
+  let last = 0;
+  (function loop(now) {
+    requestAnimationFrame(loop);
+    if (now - last < 1000 / FPS - 2) return;
+    last = now;
+    frame((now / 1000) % LOOP);
+  })(0);
+};
+img.src = window.COVER;
+</script>
+</body>
+</html>

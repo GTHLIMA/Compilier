@@ -25,6 +25,8 @@ const CHARS = " .:-=+*#%8@|/\\~";  // 0..10 brightness ramp, then strokes
 const SCENE = `
 const vec4 WINDOW = vec4(289., 280., 489., 550.);  // x0 y0 x1 y1, y0 is the top of the arch
 const float WINDOW_ARCH = 59.;
+const vec2 WIN_DUNE[9] = vec2[](vec2(289., 544.), vec2(325., 542.), vec2(345., 541.), vec2(380., 536.),
+  vec2(415., 534.), vec2(430., 525.), vec2(455., 524.), vec2(472., 518.), vec2(489., 524.));
 const vec4 LEAF    = vec4(613., 419., 741., 585.); // open door leaf, in front
 const float LEAF_HEAD = 8.;                        // heavy band across its top
 const vec4 DOORWAY = vec4(719., 394., 846., 537.); // frame behind it
@@ -70,6 +72,11 @@ bool inArched(vec2 P, vec4 r, float h) {
   return inRect(P, vec4(r.x, c.y, r.zw)) || (P.y < c.y && length((P - c) / vec2((r.z - r.x) * .5, h)) < 1.);
 }
 bool inWindow(vec2 P) { return inArched(P, WINDOW, WINDOW_ARCH); }
+float winDuneTop(float x) {
+  for (int i = 1; i < 9; i++)
+    if (x < WIN_DUNE[i].x) return mix(WIN_DUNE[i - 1].y, WIN_DUNE[i].y, clamp((x - WIN_DUNE[i - 1].x) / (WIN_DUNE[i].x - WIN_DUNE[i - 1].x), 0., 1.));
+  return WIN_DUNE[8].y;
+}
 float hash(vec2 ci) { return fract(sin(dot(ci, vec2(12.9898, 78.233))) * 43758.5453); }
 vec2 farLocal(vec2 P) { return vec2(P.x, P.y - FAR_SKEW * (P.x - (FAR.x + FAR.z) * .5)); }  // undo the tilt
 // rough distance inside the far window's arched outline (negative outside), in untilted units
@@ -154,8 +161,9 @@ void main() {
   float noise = hash(ci);
 
   // the dune in front of the door is plain sand, read from the photo like all the other sand
-  bool underDune = P.y > duneTop(P.x) && P.x > DUNE_EDGE[0].x && P.x < DUNE_EDGE[17].x;  // no dune of its own out on the open floor
-  bool win = inWindow(P), far = farEdge(P) > 0. && !underDune;
+  bool winBox = inWindow(P), underWinDune = winBox && P.y >= winDuneTop(P.x);
+  bool underDune = (P.y > duneTop(P.x) && P.x > DUNE_EDGE[0].x && P.x < DUNE_EDGE[17].x) || underWinDune;  // no dune of its own out on the open floor
+  bool win = winBox && !underWinDune, far = farEdge(P) > 0. && !underDune;
   bool door = (inRect(P, LEAF) || inRect(P, DOORWAY)) && !far && !underDune;
   bool wall = !win && !door && !far;
   bool ceil = wall && P.y < VP.y - CEIL_SLOPE * abs(P.x - VP.x);
@@ -187,6 +195,7 @@ void main() {
       g = int(clamp(.55 + .35 * speck, 0., .999) * 11.);
     }
     tone *= 1. + .07 * kick;
+    if (win) tone *= mix(.68, 1., smoothstep(0., 28., winDuneTop(P.x) - P.y));
   } else tone *= spill;
   if (sand) g = sandMark(P, lum, underDune, tone);
 
@@ -196,11 +205,13 @@ void main() {
   float alpha = texelFetch(atlas, ivec2(float(g) * cell.x + f.x, f.y), 0).a * (far ? .55 : 1.);  // far glass marks stay soft
   vec3 ph = texture(photo, toCover(p)).rgb;
   vec2 Pp = toCover(p) * U;
-  float edge = farEdge(Pp);
-  bool winPx = inWindow(Pp), farPx = edge > 0. && !underDune;
-  vec3 img = farPx ? tone * .78 : ph * clamp(tone / (cellc + 1. / 255.), .7, 1.6) * (winPx ? .62 : .3);
+  float edge = farEdge(Pp), winClear = winDuneTop(Pp.x) - Pp.y;
+  bool winPx = inWindow(Pp) && winClear > 0., farPx = edge > 0. && !underDune;
+  float winFade = winPx ? smoothstep(0., 65., winClear) : 0.;
+  vec3 img = farPx ? tone * .78 : ph * clamp(tone / (cellc + 1. / 255.), .7, 1.6) * mix(.3, .62, winFade);
   bool frame = winPx && ph.r > 1.5 * ph.b && ph.r > .5;  // the red window bars stay photographic
-  vec3 c = frame ? ph : mix(img, ink, alpha);
+  vec3 c = mix(img, ink, alpha);
+  if (frame) c = mix(c, ph, smoothstep(0., 14., winClear));
   // the far window's grille is drawn in, too small to survive in the photo, in the big window's bar colour,
   // and its rim glows softly onto the wall around it the way the big one does
   const vec3 BAR = vec3(1., .36, .16);

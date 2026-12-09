@@ -27,6 +27,8 @@ const vec4 WINDOW = vec4(289., 280., 489., 550.);  // x0 y0 x1 y1, y0 is the top
 const float WINDOW_ARCH = 59.;
 const vec2 WIN_DUNE[9] = vec2[](vec2(289., 544.), vec2(325., 542.), vec2(345., 541.), vec2(380., 536.),
   vec2(415., 534.), vec2(430., 525.), vec2(455., 524.), vec2(472., 518.), vec2(489., 524.));
+const vec2 LEFT_DUNE[7] = vec2[](vec2(-20., 668.), vec2(50., 648.), vec2(100., 635.), vec2(150., 616.),
+  vec2(200., 596.), vec2(250., 572.), vec2(289., 544.));
 const vec4 LEAF    = vec4(613., 419., 741., 585.); // open door leaf, in front
 const float LEAF_HEAD = 8.;                        // heavy band across its top
 const vec4 DOORWAY = vec4(719., 394., 846., 537.); // frame behind it
@@ -36,10 +38,10 @@ const vec4 FAR    = vec4(762.5, 451.5, 809.5, 525.); // small lit window inside 
 const float FAR_ARCH = 11.5;
 const float FAR_SKEW = .15;                        // seen slightly from the side: its right shoulder sits lower
 // outline of the dune in front of the door, traced from the original (x, top of the sand), left to right
-const vec2 DUNE_EDGE[16] = vec2[](vec2(600., 610.), vec2(645., 593.), vec2(680., 583.), vec2(705., 572.), vec2(725., 552.),
+const vec2 DUNE_EDGE[19] = vec2[](vec2(600., 610.), vec2(645., 593.), vec2(680., 583.), vec2(705., 572.), vec2(725., 552.),
   vec2(742., 530.), vec2(756., 516.), vec2(770., 512.), vec2(786., 516.), vec2(802., 521.), vec2(818., 530.),
-  vec2(838., 536.), vec2(860., 541.), vec2(891., 557.), vec2(918., 576.), vec2(990., 593.));
-const vec2 FAR_SUN = vec2(786., 516.);             // sunlit sand under the far window
+  vec2(838., 536.), vec2(860., 541.), vec2(891., 557.), vec2(918., 576.), vec2(965., 589.), vec2(1020., 604.),
+  vec2(1080., 618.), vec2(1160., 632.));
 const vec2 SUN    = vec2(383., 535.);              // sunlit sand under the window
 const vec2 VP     = vec2(683., 250.);              // where the ceiling lines meet
 const float CEIL_SLOPE = 0.47;
@@ -74,6 +76,11 @@ float winDuneTop(float x) {
     if (x < WIN_DUNE[i].x) return mix(WIN_DUNE[i - 1].y, WIN_DUNE[i].y, clamp((x - WIN_DUNE[i - 1].x) / (WIN_DUNE[i].x - WIN_DUNE[i - 1].x), 0., 1.));
   return WIN_DUNE[8].y;
 }
+float leftDuneTop(float x) {
+  for (int i = 1; i < 7; i++)
+    if (x < LEFT_DUNE[i].x) return mix(LEFT_DUNE[i - 1].y, LEFT_DUNE[i].y, smoothstep(LEFT_DUNE[i - 1].x, LEFT_DUNE[i].x, x));
+  return LEFT_DUNE[6].y;
+}
 float hash(vec2 ci) { return fract(sin(dot(ci, vec2(12.9898, 78.233))) * 43758.5453); }
 vec2 farLocal(vec2 P) { return vec2(P.x, P.y - FAR_SKEW * (P.x - (FAR.x + FAR.z) * .5)); }  // undo the tilt
 // rough distance inside the far window's arched outline (negative outside), in untilted units
@@ -103,9 +110,9 @@ vec3 farGlass(vec2 P, out float speck, out float hot) {
 }
 // the dune in front of the door: a steep left flank, and a right one that eases off onto the floor
 float duneTop(float x) {  // flat beyond the traced ends
-  for (int i = 1; i < 16; i++)
+  for (int i = 1; i < 19; i++)
     if (x < DUNE_EDGE[i].x) return mix(DUNE_EDGE[i - 1].y, DUNE_EDGE[i].y, smoothstep(DUNE_EDGE[i - 1].x, DUNE_EDGE[i].x, x));
-  return DUNE_EDGE[15].y;
+  return DUNE_EDGE[18].y;
 }
 float nearFarDune(vec2 P) {
   return smoothstep(700., 742., P.x) * (1. - smoothstep(830., 875., P.x)) * (1. - smoothstep(540., 595., P.y));
@@ -129,10 +136,11 @@ int doorGlyph(vec2 P, vec2 ci, vec2 cu) {
   return mod(ci.x, 2.) < 1. ? UPRIGHT : 0;
 }
 float depth(vec2 P) {
-  float dMain = length(vec2((P.x - SUN.x) / 2.3, P.y - SUN.y + 40.));
-  float dFar = length(vec2((P.x - FAR_SUN.x) / 2.6, P.y - FAR_SUN.y + 24.));
-  float w = smoothstep(690., 745., P.x) * (1. - smoothstep(835., 890., P.x)) * (1. - smoothstep(535., 595., P.y));
-  return mix(dMain, dFar, w * .88) + (13. * sin(P.x / 83. + P.y / 61.) + 7. * sin(P.x / 37. - P.y / 29.)) * (1. - .5 * w);
+  float d = length(vec2((P.x - SUN.x) / 2.3, P.y - SUN.y + 40.));
+  float wob = .80 * (13. * sin(P.x / 83. + P.y / 61.) + 7. * sin(P.x / 37. - P.y / 29.));
+  float ld = (1. - smoothstep(280., 420., P.x)) * (1. - .25 * smoothstep(680., 840., P.y));
+  float rd = .85 * smoothstep(720., 860., P.x) * (1. - smoothstep(660., 820., P.y));
+  return d + wob * max(0., 1. - ld - rd);
 }
 int lean(float a) { return a < 21. ? DASH : a < 69. ? BACK : a < 111. ? UPRIGHT : a < 159. ? SLASH : DASH; }
 // 1 in front of the door, fading to 0 out on the open sand
@@ -147,11 +155,11 @@ int sandMark(vec2 P, float ring, float kick, bool underDune, inout vec3 tone) {
   float ripple = sin(TAU * (dep / (22. + .045 * max(P.y - SUN.y, 0.)) - t / (2. * BEAT)));
   float gx = depth(P + vec2(1, 0)) - dep, gy = depth(P + vec2(0, 1)) - dep;
   // on the dune by the door the ripples stand upright as they travel right, so only their crests get a ~
-  float onDune = nearDoor(P) * smoothstep(-10., 10., P.y - duneTop(P.x)) * (1. - nf);
+  float onDune = nearDoor(P) * smoothstep(-10., 10., P.y - duneTop(P.x));
   int g = ripple > mix(.45, .85, onDune) ? WAVE : ripple > -.35 ? lean(mod(degrees(atan(gx, -gy)), 180.)) : DASH;
   if (lum < .13 && ripple < .2) g = DOT;
   tone *= 1.2 + .42 * ripple;
-  if (underDune && g == DOT && nf < .4 && lum > .11) g = DASH;  // no blank cells inside the open dune
+  if (underDune && g == DOT) g = DASH;  // no blank cells inside the dune
   return g;
 }
 
@@ -174,15 +182,19 @@ void main() {
   // the dune in front of the door is plain sand, read from the photo like all the other sand
   float dTopC = duneTop(P.x);
   bool winBox = inWindow(P), underWinDune = winBox && P.y >= winDuneTop(P.x);
-  bool underDune = (P.y >= dTopC && P.x > DUNE_EDGE[0].x && P.x < DUNE_EDGE[15].x) || underWinDune;  // no dune of its own out on the open floor
+  bool underLeft = P.y >= leftDuneTop(P.x) && P.x < 289.;
+  bool underDune = underLeft || (P.y >= dTopC && P.x > DUNE_EDGE[0].x) || underWinDune;  // no dune of its own out on the open floor
   bool win = winBox && !underWinDune, far = farEdge(P) > 0. && !underDune;
   bool door = (inRect(P, LEAF) || inRect(P, DOORWAY)) && !far && !underDune;
   bool wall = !win && !door && !far;
   bool ceil = wall && P.y < VP.y - CEIL_SLOPE * abs(P.x - VP.x);
-  bool sand = wall && !ceil && ((P.y > SAND_TOP && cellc.g > .45 * cellc.r) || P.y > SAND_ALL || underDune);
+  bool winJamb = wall && !underDune && P.y >= WINDOW.y + WINDOW_ARCH - 4. &&
+                 ((P.x >= 280. && P.x < WINDOW.x) || (P.x >= WINDOW.z && P.x < 501. && P.y < 524.));
+  bool sand = wall && !ceil && !winJamb && ((P.y > SAND_TOP && cellc.g > .45 * cellc.r) || P.y > SAND_ALL || underDune);
 
   // walls: upright strokes, dots where the room is darkest
   int g = lum > WALL_LUM ? UPRIGHT : noise > .45 ? COLON : DOT;
+  if (winJamb) g = UPRIGHT;
   // ceiling: every stroke runs towards the far corner
   if (ceil) g = lum < .1 ? DOT : lean(mod(degrees(atan(P.y - VP.y, P.x - VP.x)), 180.));
   float feCell = farEdge(P);
@@ -346,11 +358,6 @@ function frame(t) {
     fx.fillRect(cover.x0 + x * k, cover.y0 + y * k, dot * 2, dot);
   }
   fx.globalCompositeOperation = "source-over";
-  const beat = Math.floor(t / BEAT);
-  fx.fillStyle = "rgba(240,228,215,0.85)";
-  fx.font = `${Math.round(H / 60)}px Consolas, monospace`;
-  fx.fillText(`${BPM} bpm   bar ${Math.floor(beat / 4) + 1}   beat ${beat % 4 + 1}`, W * 0.04, H * 0.07);
-  fx.fillText(`grains ${GRAINS}`, W * 0.04, H * 0.95);
 }
 
 const img = new Image();

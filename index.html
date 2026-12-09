@@ -32,14 +32,14 @@ const float LEAF_HEAD = 8.;                        // heavy band across its top
 const vec4 DOORWAY = vec4(719., 394., 846., 537.); // frame behind it
 const float JAMB = 836.;                           // thin post down its right side...
 const vec2 STUDS = vec2(437., 450.);               // ...with two + studs on it
-const vec4 FAR    = vec4(762.5, 451.5, 809.5, 523.5); // small lit window inside the doorway
+const vec4 FAR    = vec4(762.5, 451.5, 809.5, 525.); // small lit window inside the doorway
 const float FAR_ARCH = 11.5;
 const float FAR_SKEW = .15;                        // seen slightly from the side: its right shoulder sits lower
 // outline of the dune in front of the door, traced from the original (x, top of the sand), left to right
-const vec2 DUNE_EDGE[20] = vec2[](vec2(600., 610.), vec2(645., 593.), vec2(680., 583.), vec2(702., 576.), vec2(716., 559.),
-  vec2(731., 546.), vec2(737., 522.), vec2(742., 493.), vec2(756., 502.), vec2(764., 507.), vec2(773., 509.),
-  vec2(776., 517.), vec2(786., 518.), vec2(795., 524.), vec2(803., 523.), vec2(816., 536.), vec2(850., 538.),
-  vec2(891., 557.), vec2(918., 576.), vec2(990., 593.));
+const vec2 DUNE_EDGE[16] = vec2[](vec2(600., 610.), vec2(645., 593.), vec2(680., 583.), vec2(705., 572.), vec2(725., 552.),
+  vec2(742., 530.), vec2(756., 516.), vec2(770., 512.), vec2(786., 516.), vec2(802., 521.), vec2(818., 530.),
+  vec2(838., 536.), vec2(860., 541.), vec2(891., 557.), vec2(918., 576.), vec2(990., 593.));
+const vec2 FAR_SUN = vec2(786., 516.);             // sunlit sand under the far window
 const vec2 SUN    = vec2(383., 535.);              // sunlit sand under the window
 const vec2 VP     = vec2(683., 250.);              // where the ceiling lines meet
 const float CEIL_SLOPE = 0.47;
@@ -79,9 +79,8 @@ vec2 farLocal(vec2 P) { return vec2(P.x, P.y - FAR_SKEW * (P.x - (FAR.x + FAR.z)
 // rough distance inside the far window's arched outline (negative outside), in untilted units
 float farEdge(vec2 P) {
   vec2 q = farLocal(P), c = vec2((FAR.x + FAR.z) * .5, FAR.y + FAR_ARCH), r = vec2((FAR.z - FAR.x) * .5, FAR_ARCH);
-  float side = min(min(r.x - abs(q.x - c.x), FAR.w - P.y), (FAR.z - P.x) + (510.5 - P.y) * .68);
-  float archTop = c.y - r.y * (1. - pow(clamp(abs(q.x - c.x) / r.x, 0., 1.), 1.45));
-  return min(side, (q.y - archTop) * .85);
+  float side = min(r.x - abs(q.x - c.x), FAR.w - P.y);
+  return q.y < c.y ? min(side, (1. - length((q - c) / r)) * FAR_ARCH) : side;
 }
 float farBars(vec2 P) {
   vec2 q = farLocal(P);
@@ -102,15 +101,17 @@ vec3 farGlass(vec2 P, out float speck, out float hot) {
       + .75 * exp(-(pow((P.x - 768.) / 6., 2.) + pow((P.y - 502.) / 7., 2.)));
   return mix(low, top, smoothstep(491., 471., P.y)) + min(.16, hot * .13);
 }
-float sillBeam(vec2 P) {
-  float dx = P.x - 811., dy = P.y - (528.5 + .36 * dx);
-  return exp(-(pow(dx / 18., 2.) + pow(dy / 8., 2.))) * smoothstep(790., 799., P.x);
-}
 // the dune in front of the door: a steep left flank, and a right one that eases off onto the floor
 float duneTop(float x) {  // flat beyond the traced ends
-  for (int i = 1; i < 20; i++)
-    if (x < DUNE_EDGE[i].x) return mix(DUNE_EDGE[i - 1].y, DUNE_EDGE[i].y, clamp((x - DUNE_EDGE[i - 1].x) / (DUNE_EDGE[i].x - DUNE_EDGE[i - 1].x), 0., 1.));
-  return DUNE_EDGE[19].y;
+  for (int i = 1; i < 16; i++)
+    if (x < DUNE_EDGE[i].x) return mix(DUNE_EDGE[i - 1].y, DUNE_EDGE[i].y, smoothstep(DUNE_EDGE[i - 1].x, DUNE_EDGE[i].x, x));
+  return DUNE_EDGE[15].y;
+}
+float nearFarDune(vec2 P) {
+  return smoothstep(700., 742., P.x) * (1. - smoothstep(830., 875., P.x)) * (1. - smoothstep(540., 595., P.y));
+}
+float farSpill(vec2 P) {
+  return exp(-(pow((P.x - 786.) / 42., 2.) + pow((P.y - 520.) / 26., 2.)));
 }
 // the door: a leaf with a heavy head band over rows of +-+- studs, and behind it
 // a frame of tall slats under a double beam, with a studded post down its right side
@@ -128,8 +129,10 @@ int doorGlyph(vec2 P, vec2 ci, vec2 cu) {
   return mod(ci.x, 2.) < 1. ? UPRIGHT : 0;
 }
 float depth(vec2 P) {
-  vec2 d = vec2((P.x - SUN.x) / 2.3, P.y - SUN.y + 40.);
-  return length(d) + 13. * sin(P.x / 83. + P.y / 61.) + 7. * sin(P.x / 37. - P.y / 29.);
+  float dMain = length(vec2((P.x - SUN.x) / 2.3, P.y - SUN.y + 40.));
+  float dFar = length(vec2((P.x - FAR_SUN.x) / 2.6, P.y - FAR_SUN.y + 24.));
+  float w = smoothstep(690., 745., P.x) * (1. - smoothstep(835., 890., P.x)) * (1. - smoothstep(535., 595., P.y));
+  return mix(dMain, dFar, w * .88) + (13. * sin(P.x / 83. + P.y / 61.) + 7. * sin(P.x / 37. - P.y / 29.)) * (1. - .5 * w);
 }
 int lean(float a) { return a < 21. ? DASH : a < 69. ? BACK : a < 111. ? UPRIGHT : a < 159. ? SLASH : DASH; }
 // 1 in front of the door, fading to 0 out on the open sand
@@ -137,23 +140,18 @@ float nearDoor(vec2 P) {
   return smoothstep(LEAF.x - 60., LEAF.x + 60., P.x) * (1. - smoothstep(DOORWAY.z - 40., DOORWAY.z + 160., P.x))
        * (1. - smoothstep(LEAF.w - 20., LEAF.w + 120., P.y));
 }
-int sandMark(vec2 P, vec2 ci, float lum, bool underDune, inout vec3 tone) {
-  float dep = depth(P);
+int sandMark(vec2 P, float ring, float kick, bool underDune, inout vec3 tone) {
+  float nf = nearFarDune(P), fs = farSpill(P) * (1. + .12 * kick);
+  tone = mix(tone, mix(vec3(.16, .07, .03), vec3(.38, .28, .22), fs) * ring, nf * .88);
+  float lum = max(tone.r, max(tone.g, tone.b)), dep = depth(P);
   float ripple = sin(TAU * (dep / (22. + .045 * max(P.y - SUN.y, 0.)) - t / (2. * BEAT)));
   float gx = depth(P + vec2(1, 0)) - dep, gy = depth(P + vec2(0, 1)) - dep;
   // on the dune by the door the ripples stand upright as they travel right, so only their crests get a ~
-  float onDune = nearDoor(P) * smoothstep(-10., 10., P.y - duneTop(P.x));
+  float onDune = nearDoor(P) * smoothstep(-10., 10., P.y - duneTop(P.x)) * (1. - nf);
   int g = ripple > mix(.45, .85, onDune) ? WAVE : ripple > -.35 ? lean(mod(degrees(atan(gx, -gy)), 180.)) : DASH;
   if (lum < .13 && ripple < .2) g = DOT;
   tone *= 1.2 + .42 * ripple;
-  float crest = (P.x > 735. && P.x < 798.) ? smoothstep(0., 15., P.y - duneTop(P.x)) : 1.;
-  if (underDune && g == DOT && crest > .6) g = DASH;  // no blank cells inside the dune
-  tone *= mix(.28, 1., crest);
-  float sb = sillBeam(P);
-  if (sb > .2 && P.x >= 804. && P.x < JAMB + 2.) {
-    g = mod(ci.x, 2.) < 1. ? UPRIGHT : DOT;
-    tone = mix(tone, vec3(.58, .5, .47), clamp(sb * 1.15, 0., .92));
-  }
+  if (underDune && g == DOT && nf < .4 && lum > .11) g = DASH;  // no blank cells inside the open dune
   return g;
 }
 
@@ -174,8 +172,9 @@ void main() {
   float noise = hash(ci);
 
   // the dune in front of the door is plain sand, read from the photo like all the other sand
+  float dTopC = duneTop(P.x);
   bool winBox = inWindow(P), underWinDune = winBox && P.y >= winDuneTop(P.x);
-  bool underDune = (P.y > duneTop(P.x) && P.x > DUNE_EDGE[0].x && P.x < DUNE_EDGE[19].x) || underWinDune;  // no dune of its own out on the open floor
+  bool underDune = (P.y >= dTopC && P.x > DUNE_EDGE[0].x && P.x < DUNE_EDGE[15].x) || underWinDune;  // no dune of its own out on the open floor
   bool win = winBox && !underWinDune, far = farEdge(P) > 0. && !underDune;
   bool door = (inRect(P, LEAF) || inRect(P, DOORWAY)) && !far && !underDune;
   bool wall = !win && !door && !far;
@@ -187,7 +186,13 @@ void main() {
   // ceiling: every stroke runs towards the far corner
   if (ceil) g = lum < .1 ? DOT : lean(mod(degrees(atan(P.y - VP.y, P.x - VP.x)), 180.));
   float feCell = farEdge(P);
-  if (door) g = doorGlyph(P, ci, cell / D * U);
+  if (door) {
+    g = doorGlyph(P, ci, cell / D * U);
+    float slatFade = smoothstep(0., 18., dTopC - P.y);
+    if (feCell > -18. && P.x > LEAF.z && P.x < JAMB - 4.)
+      tone += vec3(.32, .11, .05) * exp(min(0., feCell) / 9.) * (.35 + .65 * smoothstep(762., 805., P.x)) * slatFade;
+    tone *= mix(.45, 1., slatFade);
+  }
   // once a bar a ring of warm light walks out across the room
   float wave = fract(t / (4. * BEAT));
   float ring = 1. + .75 * exp(-pow((distance(P, SUN) - 1100. * wave) / 75., 2.)) * (1. - wave);
@@ -204,50 +209,43 @@ void main() {
     tone += puff * (vec3(236, 232, 214) / 255. - tone);
     g = int(clamp(.25 + .55 * lum + .4 * puff, 0., .999) * 11.);
     tone *= (1. + .07 * kick) * mix(.68, 1., smoothstep(0., 28., winDuneTop(P.x) - P.y));
-  } else if (!far) tone *= spill;
-  if (door) {
-    if (feCell > -18. && P.x > LEAF.z && P.x < JAMB - 4.)
-      tone += vec3(.32, .11, .05) * exp(min(0., feCell) / 9.) * (.35 + .65 * smoothstep(762., 805., P.x));
-    float sbD = sillBeam(P);
-    if (sbD > .18 && P.x < JAMB + 2.) tone = mix(tone, vec3(.58, .5, .47), clamp(sbD * 1.15, 0., .92));
-  }
-  if (sand) g = sandMark(P, ci, lum, underDune, tone);
-
-  float fSpeck, fHot;
-  vec3 fCell = farGlass(P, fSpeck, fHot) * (1. + .04 * kick) * ring;
-  int farG = int(clamp(.54 + .32 * fSpeck + .1 * min(1., fHot), 0., .999) * 11.);
-  vec3 farInk = clamp(fCell * 1.15 + .08, 0., 1.);
+  } else if (far) {
+    float fSpeck, fHot;
+    tone = farGlass(P, fSpeck, fHot) * (1. + .04 * kick) * ring * mix(.55, 1., smoothstep(0., 28., dTopC - P.y));
+    g = int(clamp(.54 + .32 * fSpeck + .1 * min(1., fHot), 0., .999) * 11.);
+  } else tone *= spill;
+  if (sand) g = sandMark(P, ring, kick, underDune, tone);
 
   // ink the glyph over the photograph, which stays underneath turned well down
-  vec3 ink = clamp(tone * (win ? 1.08 : 1.62) + 16. / 255., 0., 1.);
+  vec3 ink = clamp(tone * (win ? 1.08 : far ? 1.12 : 1.62) + 16. / 255., 0., 1.);
   vec2 f = p - ci * cell;
+  float cellA = far ? .5 : door ? mix(.35, 1., smoothstep(0., 14., dTopC - P.y)) : 1.;
+  float alpha = texelFetch(atlas, ivec2(float(g) * cell.x + f.x, f.y), 0).a * cellA;
   vec3 ph = textureLod(photo, toCover(p), 0.).rgb;
   vec2 Pp = toCover(p) * U;
   float edge = farEdge(Pp), farClear = duneTop(Pp.x) - Pp.y, winClear = winDuneTop(Pp.x) - Pp.y;
-  float alpha = (far && farClear < 0.) ? 0. : texelFetch(atlas, ivec2(float(g) * cell.x + f.x, f.y), 0).a;
   bool winPx = inWindow(Pp) && winClear > 0.;
   float winFade = winPx ? smoothstep(0., 65., winClear) : 0.;
-  float alcove = (Pp.x > LEAF.z && Pp.x < JAMB && Pp.y > 416. && farClear > 0.) ? exp(min(0., edge) / 22.) : 0.;
+  float alcove = (Pp.x > LEAF.z && Pp.x < JAMB && Pp.y > 416.) ? exp(min(0., edge) / 22.) * smoothstep(0., 20., farClear) : 0.;
   vec3 img = ph * clamp(tone / (cellc + 1. / 255.), .7, 1.6) * (winPx ? mix(.3, .62, winFade) : mix(.3, .66, alcove));
-  float sbPx = sillBeam(Pp);
-  if (!winPx && sbPx > .01) img = mix(img, vec3(.42, .34, .31), sbPx * .78);
+  vec3 duneBg = mix(vec3(.048, .021, .011), vec3(.27, .21, .18), farSpill(Pp) * (1. + .12 * kick)) * ring;
+  if (!winPx) img = mix(img, duneBg, nearFarDune(Pp) * smoothstep(8., -4., farClear) * .9);
+  float farFade = smoothstep(0., 36., farClear);
+  float wBg = smoothstep(-1.5, 1.2, edge) * smoothstep(-2., 2., farClear);
+  float rSun = smoothstep(780., 805., Pp.x) * smoothstep(524., 506., Pp.y);
+  if (wBg > .001) {
+    float pSpeck, pHot, barFade = smoothstep(0., 18., farClear);
+    vec3 imgIn = mix(duneBg, farGlass(Pp, pSpeck, pHot) * (1. + .04 * kick) * ring * .92, farFade);
+    imgIn = mix(imgIn, vec3(.48, .27, .23), farBars(Pp) * .7 * barFade);
+    float rimW = (1. - smoothstep(0., 1.3 + 1.5 * rSun, edge)) * barFade;
+    imgIn = mix(imgIn, mix(vec3(.36, .16, .1), vec3(.94, .3, .12), rSun), rimW * (.6 + .35 * rSun));
+    img = mix(img, imgIn, wBg);
+  }
   bool frame = winPx && ph.r > 1.5 * ph.b && ph.r > .5;  // the red window bars stay photographic
   vec3 c = mix(img, ink, alpha);
   if (frame) c = mix(c, ph, smoothstep(0., 14., winClear));
-  float rSun = smoothstep(780., 805., Pp.x) * smoothstep(522., 508., Pp.y);
   if (farClear > 0. && edge <= 0. && edge > -40.)
-    c += vec3(.95, .26, .1) * (.04 + .34 * rSun) * exp(edge / (2. + 3. * rSun));
-  float wBlend = smoothstep(-.7, .9, edge) * smoothstep(-.6, 1.4, farClear);
-  if (wBlend > .001) {
-    float pSpeck, pHot;
-    vec3 imgIn = farGlass(Pp, pSpeck, pHot) * (1. + .04 * kick) * ring * .92;
-    float aIn = texelFetch(atlas, ivec2(float(farG) * cell.x + f.x, f.y), 0).a * .48;
-    vec3 cIn = mix(imgIn, farInk, aIn);
-    cIn = mix(cIn, vec3(.48, .27, .23), farBars(Pp) * .7);
-    float rimW = 1. - smoothstep(0., 1.3 + 1.5 * rSun, edge);
-    cIn = mix(cIn, mix(vec3(.36, .16, .1), vec3(.94, .3, .12), rSun), rimW * (.6 + .35 * rSun));
-    c = mix(c, cIn, wBlend);
-  }
+    c += vec3(.95, .26, .1) * (.04 + .34 * rSun) * exp(edge / (2. + 3. * rSun)) * smoothstep(0., 18., farClear);
   o = vec4(c, 1);
 }`;
 
